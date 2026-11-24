@@ -7,13 +7,19 @@ use std::hash::{Hash, Hasher};
 use crate::config::{get_proxy_config, get_effective_features};
 
 pub static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(std::time::Duration::from_secs(15))
         .pool_max_idle_per_host(10)
-        .pool_idle_timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_default()
+        .pool_idle_timeout(std::time::Duration::from_secs(15));
+
+    if std::env::var("SSL_NO_VERIFY").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+        || std::env::var("DANGER_ACCEPT_INVALID_CERTS").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+    {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+
+    builder.build().unwrap_or_default()
 });
 
 pub fn generate_uuid_v4() -> String {
@@ -602,7 +608,27 @@ pub fn transform_to_google_body(
         adaptive_tier = Some(eff.to_lowercase());
     }
 
-    if is_cli {
+    // Gemini Live (Nov 2026, see docs/live-models-research.md): Live ids
+    // (`gemini-3.8-live`, `-extended-thinking`, transcribe/translate, legacy
+    // `3.1-flash-live-preview` / `2.5-flash-native-audio-preview-*`) are
+    // WebSocket-only upstream with no tier-split variants: pass the exact id
+    // through (never remap `gemini-3.8-live` to a flash variant, never strip
+    // `-preview` from legacy ids). Bare `gemini-live` aliases stable.
+    // Best-effort: Antigravity lists no Live ids today.
+    let is_live_request = raw_model.contains("live") || raw_model.contains("native-audio");
+    if is_live_request {
+        if base_model == "gemini-live" {
+            google_model = "gemini-3.8-live".to_string();
+        } else if let Some(t) = extracted_tier {
+            let suffix = format!("-{}", t);
+            google_model = resolved_model
+                .strip_suffix(&suffix)
+                .unwrap_or(&resolved_model)
+                .to_string();
+        } else {
+            google_model = resolved_model.clone();
+        }
+    } else if is_cli {
         if !google_model.contains("claude") {
             if google_model.contains("gpt") {
                 if google_model.contains("thinking") {
@@ -631,9 +657,40 @@ pub fn transform_to_google_body(
             google_model = "gemini-3.1-flash-lite".to_string();
         } else if raw_model.contains("gpt-oss-120b") || base_model.contains("gpt-oss-120b") {
             google_model = "gpt-oss-120b-medium".to_string();
+        } else if base_model.contains("gemini-4-argon") {
+            // Gemini 4 Argon (GA Oct 13 2026, stable id `gemini-4-argon`):
+            // flagship reasoning model for coding/agents/science, unified
+            // 1,048,576-token input+output window, sync output ceiling 65,536
+            // (beyond that needs Interactions background long-decode, which
+            // this v1internal proxy does not speak). No tier-split upstream
+            // variants: -high/-medium/-low suffixes only select thinkingLevel,
+            // upstream id stays `gemini-4-argon`. Google default level is
+            // medium; thinking+answer share generation headroom
+            // (headroom = 1,048,576 - input tokens).
+            google_model = "gemini-4-argon".to_string();
+            if adaptive_tier.is_none()
+                || adaptive_tier.as_deref() == Some("tiered")
+            {
+                adaptive_tier = Some("medium".to_string());
+            }
+        } else if base_model.contains("gemini-4-hydrogen")
+            || base_model.contains("gemini-4-neon")
+            || base_model.contains("gemini-4-carbon")
+        {
+            // Gemini 4 family from the Antigravity 2.33 catalogue (2026-11-20):
+            // Hydrogen Sonar (M578) is the only currently enabled member; the
+            // bare Hydrogen/Neon/Carbon ids are plan-gated (Pro/Ultra) upstream.
+            // Upstream accepts the bare id plus a thinkingLevel, so strip any
+            // caller suffix and preserve the exact `-sonar` variant id.
+            google_model = if base_model.contains("hydrogen-sonar") {
+                "gemini-4-hydrogen-sonar".to_string()
+            } else {
+                base_model.clone()
+            };
         } else if base_model.contains("gemini-3.8") {
-            // Live-verified 2026-09-05 (sandbox): bare `gemini-3.8-flash` 404s;
-            // catalog lists `gemini-3.8-flash-tiered` (M322). Default to tiered.
+            // Live-verified 2026-10-12 (sandbox, device UA): high=M318,
+            // medium=M319, low=M320, tiered=M322 all 200; bare id 404s.
+            // Default to tiered.
             let tier = adaptive_tier.as_deref().unwrap_or("tiered");
             if tier == "low" || tier == "none" || tier == "off" {
                 google_model = "gemini-3.8-flash-low".to_string();
@@ -645,7 +702,19 @@ pub fn transform_to_google_body(
                 google_model = "gemini-3.8-flash-tiered".to_string();
             }
         } else if base_model.contains("gemini-3.7") {
-            google_model = "gemini-3.7-flash-tiered".to_string();
+            // Live-verified 2026-10-12 (sandbox, device UA): high=M298,
+            // medium=M299, low=M300, tiered=M301 all 200; bare id 404s.
+            // Default to tiered, honor explicit -low/-medium/-high suffix.
+            let tier = adaptive_tier.as_deref().unwrap_or("tiered");
+            if tier == "low" || tier == "none" || tier == "off" {
+                google_model = "gemini-3.7-flash-low".to_string();
+            } else if tier == "medium" {
+                google_model = "gemini-3.7-flash-medium".to_string();
+            } else if tier == "high" || tier == "xhigh" || tier == "max" {
+                google_model = "gemini-3.7-flash-high".to_string();
+            } else {
+                google_model = "gemini-3.7-flash-tiered".to_string();
+            }
         } else if base_model.contains("gemini-3.6") {
             let tier = adaptive_tier.as_deref().unwrap_or("high");
             if tier == "low" {
@@ -880,7 +949,14 @@ pub fn transform_to_google_body(
         .or_else(|| openai_body.get("providerOptions").and_then(|p| p.get("thinkingBudget")).and_then(|v| v.as_i64()));
 
     if thinking_budget.is_none() && is_thinking_model {
-        let tier = adaptive_tier.as_deref().unwrap_or("low");
+        // Live extended-thinking has no suffixed tiers; its default level is
+        // medium (see thinkingConfig below), so default the budget there too.
+        let default_tier = if google_model.contains("extended-thinking") {
+            "medium"
+        } else {
+            "low"
+        };
+        let tier = adaptive_tier.as_deref().unwrap_or(default_tier);
         thinking_budget = Some(match tier {
             "low" => 8192,
             "medium" => 16000,
@@ -1178,6 +1254,16 @@ pub fn transform_to_google_body(
 
     let is_thinking_eligible = is_thinking_model || google_model.contains("gemini") || google_model.contains("agent") || google_model.contains("thinking");
 
+    // Live thinking rules (official per-model docs, see
+    // docs/live-models-research.md): base `gemini-3.8-live` forbids
+    // thinkingLevel (fixed interleaved reasoning) and transcribe/translate
+    // are non-reasoning, so default live requests omit thinkingConfig; only
+    // the extended-thinking variant takes a level, and any other live id
+    // stays budget-only even when the caller asked for thinking.
+    let is_live_model = google_model.contains("live") || google_model.contains("native-audio");
+    let is_live_extended_thinking = is_live_model && google_model.contains("extended-thinking");
+    let live_thinking_requested = is_thinking_model || has_explicit_budget;
+
     // Live-verified 2026-09-07 on gemini-3.5-flash-lite (M277, sandbox):
     // bare thinkingBudget 0 -> 400 INVALID_ARGUMENT, but budget 0 WITH a
     // thinkingLevel returns 200 with FULL thought traces (level wins, the 0
@@ -1186,26 +1272,43 @@ pub fn transform_to_google_body(
     // so omit is the true reasoning-off for lite. Never send bare 0.
     let lite_no_disable = google_model == "gemini-3.5-flash-lite" && is_none_reasoning;
 
-    if is_none_reasoning && !lite_no_disable && (google_model.contains("gemini") || google_model.contains("thinking")) {
+    if is_none_reasoning
+        && !lite_no_disable
+        && !is_live_model
+        && (google_model.contains("gemini") || google_model.contains("thinking"))
+    {
         // Explicitly force thinkingBudget: 0 to disable server-side reasoning for ultra-low latency
         let thinking_config = serde_json::json!({
             "thinkingBudget": 0
         });
         google_request.get_mut("generationConfig").unwrap().as_object_mut().unwrap()
             .insert("thinkingConfig".to_string(), thinking_config);
-    } else if is_thinking_eligible && !is_none_reasoning {
+    } else if is_thinking_eligible
+        && !is_none_reasoning
+        && (!is_live_model || is_live_extended_thinking || live_thinking_requested)
+    {
         let raw_budget = thinking_budget.unwrap_or(16000);
         let budget = if raw_budget > 65535 { 65535 } else { raw_budget };
         let mut thinking_config = serde_json::json!({
             "thinkingBudget": budget,
             "includeThoughts": true
         });
-        if google_model.contains("gemini") && !google_model.contains("agent") {
+        if (google_model.contains("gemini-3") || google_model.contains("gemini-4"))
+            && !google_model.contains("pro-agent")
+            && (!is_live_model || is_live_extended_thinking)
+        {
             let raw_level = adaptive_tier.or(extracted_tier.map(|s| s.to_string()));
             let level = match raw_level.as_deref() {
                 Some("high") | Some("xhigh") | Some("max") => "high",
                 Some("medium") => "medium",
                 Some("low") => "low",
+                // Gemini 4 Argon/Neon/Hydrogen/Carbon default to medium per the
+                // Antigravity 2.33 catalogue; Hydrogen Sonar defaults to low.
+                _ if google_model.contains("gemini-4-argon")
+                    || google_model.contains("gemini-4-neon")
+                    || google_model.contains("gemini-4-carbon")
+                    || (google_model.contains("gemini-4-hydrogen") && !google_model.contains("sonar")) => "medium",
+                _ if is_live_extended_thinking => "medium",
                 _ => "low",
             };
             thinking_config.as_object_mut().unwrap().insert("thinkingLevel".to_string(), Value::String(level.to_string()));
@@ -1335,7 +1438,7 @@ pub fn transform_to_google_body(
         });
 
         if has_functions && has_builtin {
-            let is_gemini3 = google_model.contains("gemini-3") || google_model.contains("gemini-pro-agent") || google_model.contains("flash_lite_preview");
+            let is_gemini3 = google_model.contains("gemini-3") || google_model.contains("gemini-4-argon") || google_model.contains("gemini-4") || google_model.contains("gemini-pro-agent") || google_model.contains("flash_lite_preview");
             if is_gemini3 {
                 let tools_mut = google_request.get_mut("tools").unwrap().as_array_mut().unwrap();
                 if features.prioritize_search_over_tools {

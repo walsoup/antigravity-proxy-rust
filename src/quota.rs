@@ -19,7 +19,7 @@ pub async fn fetch_quota(account: &AntigravityAccount, retry_enabled: bool) -> R
     let config = get_proxy_config();
     let sandbox_endpoints = config.endpoints.sandbox;
 
-    let mut candidate_base_urls = Vec::new();
+    let mut sandbox_base_urls = Vec::new();
     for ep in &sandbox_endpoints {
         let fixed_ep = ep.replace("daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com");
         if let Ok(parsed) = reqwest::Url::parse(&fixed_ep) {
@@ -27,17 +27,25 @@ pub async fn fetch_quota(account: &AntigravityAccount, retry_enabled: bool) -> R
                 let scheme = parsed.scheme();
                 let port = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
                 let base = format!("{}://{}{}", scheme, host, port);
-                if !candidate_base_urls.contains(&base) {
-                    candidate_base_urls.push(base);
+                if !sandbox_base_urls.contains(&base) {
+                    sandbox_base_urls.push(base);
                 }
             }
         }
     }
-    if !candidate_base_urls.contains(&"https://daily-cloudcode-pa.sandbox.googleapis.com".to_string()) {
-        candidate_base_urls.push("https://daily-cloudcode-pa.sandbox.googleapis.com".to_string());
+    if !sandbox_base_urls.contains(&"https://daily-cloudcode-pa.sandbox.googleapis.com".to_string()) {
+        sandbox_base_urls.push("https://daily-cloudcode-pa.sandbox.googleapis.com".to_string());
     }
-    if !candidate_base_urls.contains(&"https://cloudcode-pa.googleapis.com".to_string()) {
-        candidate_base_urls.push("https://cloudcode-pa.googleapis.com".to_string());
+
+    // Live-verified 2026-10-16: the production host advertises the full catalogue
+    // (31 models, incl. gemini-3.6-* and gemini-3.1-pro-high/low); the sandbox host
+    // returns only a 22-model subset. Prefer production and fall back to sandbox.
+    let mut candidate_base_urls = Vec::new();
+    candidate_base_urls.push("https://cloudcode-pa.googleapis.com".to_string());
+    for base in sandbox_base_urls {
+        if !candidate_base_urls.contains(&base) {
+            candidate_base_urls.push(base);
+        }
     }
 
     let fp = match &account.fingerprint {
@@ -68,9 +76,13 @@ pub async fn fetch_quota(account: &AntigravityAccount, retry_enabled: bool) -> R
                 "project": project_id
             });
 
+            // Live-verified 2026-10-12: Google gates canary/tier-split models on the
+            // User-Agent. Bare "antigravity" hides 6 models (3.7/3.8 high/medium/low);
+            // the fingerprinted device UA ("antigravity/<version> <platform>") reveals them.
+            let device_ua = fp.user_agent.clone();
             let res = match client.post(&fetch_url)
                 .headers(headers.clone())
-                .header("User-Agent", "antigravity")
+                .header("User-Agent", device_ua.clone())
                 .json(&payload)
                 .send()
                 .await
@@ -118,7 +130,7 @@ pub async fn fetch_quota(account: &AntigravityAccount, retry_enabled: bool) -> R
                 headers_fallback.remove("x-goog-user-project");
                 if let Ok(res_empty) = client.post(&fetch_url)
                     .headers(headers_fallback)
-                    .header("User-Agent", "antigravity")
+                    .header("User-Agent", device_ua.clone())
                     .json(&serde_json::json!({}))
                     .send()
                     .await
@@ -410,6 +422,19 @@ pub async fn scan_available_models(probe_candidates: bool) -> Vec<String> {
         let usable: Vec<AntigravityAccount> = accounts.into_iter().filter(|a| !a.refresh_token.is_empty()).collect();
         if let Some(acc) = usable.first() {
             let candidates = vec![
+                "gemini-4-argon",
+                "gemini-4-argon-high",
+                "gemini-4-argon-medium",
+                "gemini-4-argon-low",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-4-hydrogen-sonar",
+                "gemini-4-neon",
+                "gemini-live",
+                "gemini-3.8-live",
+                "gemini-3.8-live-extended-thinking",
+                "gemini-3.5-transcribe-live",
+                "gemini-3.5-live-translate-preview",
                 "gemini-4-flash",
                 "gemini-4-pro",
                 "gemini-4.0-flash",

@@ -6,7 +6,7 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use sha2::{Sha256, Digest};
 use base64::prelude::*;
-use crate::config::get_proxy_config;
+use crate::config::{get_proxy_config, get_effective_features};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DeviceFingerprint {
@@ -484,7 +484,12 @@ pub fn emit_account_flash(email: &str, status: &str) {
 
 pub fn get_family_name(model_name: &str) -> String {
     let n = model_name.to_lowercase();
-    if n.contains("gemini") {
+    // Gemini 4 Argon is metered on its OWN usage bucket, separate from the
+    // unified Gemini family, so its cooldowns/soft-quota must not share the
+    // Gemini key. Match "argon" before the generic gemini branch.
+    if n.contains("argon") {
+        "Argon".to_string()
+    } else if n.contains("gemini") {
         "Gemini".to_string()
     } else if n.contains("claude") || n.contains("gpt") {
         "Claude/GPT".to_string()
@@ -736,8 +741,13 @@ pub async fn get_best_account(
 
         let scheduling_mode = get_proxy_config().scheduling.mode;
         let max_wait_sec = get_proxy_config().scheduling.max_cache_first_wait_seconds;
-        
-        if candidates.is_empty() && scheduling_mode == "cache_first" && client_id.is_some() {
+        // `promptCaching` has no upstream API to call (v1internal is stateless
+        // and never reports cachedContentTokenCount), so it is honored as
+        // prefix-affinity: wait for the sticky account instead of spraying
+        // the conversation prefix across accounts.
+        let cache_first = scheduling_mode == "cache_first" || get_effective_features().prompt_caching;
+
+        if candidates.is_empty() && cache_first && client_id.is_some() {
             let cid = client_id.unwrap();
             let sticky_email = {
                 let state = AUTH_STATE.read().unwrap();
@@ -997,6 +1007,16 @@ pub static OAUTH_SETTINGS: Lazy<OAuthConfig> = Lazy::new(|| {
     }
 });
 
+// Version of the Antigravity client this proxy impersonates. Google gates
+// model visibility on the client version/UA (see quota.rs note), so keep this
+// in step with the installed desktop app. Override with ANTIGRAVITY_VERSION.
+pub fn antigravity_version() -> String {
+    std::env::var("ANTIGRAVITY_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "2.23.0".to_string())
+}
+
 pub fn generate_verifier() -> String {
     let mut rng = rand::thread_rng();
     let bytes: Vec<u8> = (0..32).map(|_| rng.r#gen::<u8>()).collect();
@@ -1231,7 +1251,7 @@ pub fn generate_fingerprint_for_email(email: Option<&str>) -> DeviceFingerprint 
     };
 
     DeviceFingerprint {
-        user_agent: format!("antigravity/99.0.0 {}", platform),
+        user_agent: format!("antigravity/{} {}", antigravity_version(), platform),
         quota_user,
         device_id,
         platform,
@@ -1280,9 +1300,11 @@ pub fn get_impersonation_headers_builder(
     );
     headers.insert(
         reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/99.0.0 Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36"
-        ),
+        reqwest::header::HeaderValue::from_str(&format!(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/{} Chrome/138.0.7204.235 Electron/37.3.1 Safari/537.36",
+            antigravity_version()
+        ))
+        .unwrap(),
     );
     headers.insert(
         reqwest::header::HeaderName::from_static("x-goog-api-client"),

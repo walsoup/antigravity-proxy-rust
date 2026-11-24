@@ -1493,7 +1493,7 @@ setInterval(() => {
 }, 5000);
 
 function manualOauthCallback() {
-    const url = prompt("Paste the full callback URL that failed to load (e.g., https://127.0.0.1:3000/oauth-callback?code=...):");
+    const url = prompt("Paste the full callback URL that failed to load (e.g., http://localhost:3000/oauth-callback?code=...):");
     if (!url) return;
     
     try {

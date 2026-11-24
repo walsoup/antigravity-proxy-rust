@@ -1,6 +1,6 @@
 use axum::{
     body::Body,
-    extract::{Path, Query},
+    extract::{DefaultBodyLimit, Path, Query},
     http::{header, HeaderMap, StatusCode},
     response::{sse::Event, IntoResponse, Response, Sse},
     routing::{delete, get, post},
@@ -193,6 +193,11 @@ async fn main() {
             Router::new().nest_service("/", ServeDir::new("src/frontend")).layer(axum::middleware::from_fn(no_cache_middleware)),
         )
         .route("/", get(|| async { axum::response::Redirect::to("/frontend/index.html") }))
+        // Disable axum's default 2MB JSON limit ("Failed to buffer the request
+        // body: length limit exceeded" -> HTTP 413) and allow large agentic
+        // payloads (tool results, images, 1M-token contexts) up to 100MB.
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(100 * 1024 * 1024))
+        .layer(DefaultBodyLimit::disable())
         .layer(cors);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -381,6 +386,24 @@ async fn models_handler(headers: HeaderMap, Query(query): Query<HashMap<String, 
     }
 
     let default_models = vec![
+        "gemini-4-argon",
+        "gemini-4-argon-high",
+        "gemini-4-argon-medium",
+        "gemini-4-argon-low",
+        // Gemini 4 family exposed by Antigravity 2.33 (2026-11-20). Hydrogen
+        // Sonar (M578) is live on the sandbox catalogue; Hydrogen/Neon/Carbon
+        // are advertised but plan-gated (Pro/Ultra) upstream for now.
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen-sonar",
+        "gemini-4-neon",
+        "gemini-live",
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+        "gemini-3.5-transcribe-live",
+        "gemini-3.5-live-translate-preview",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
         "gemini-3.8-flash",
         "gemini-3.8-flash-tiered",
         "gemini-3.8-flash-max",
@@ -466,11 +489,13 @@ async fn models_handler(headers: HeaderMap, Query(query): Query<HashMap<String, 
         let is_gpt = lower.contains("gpt-oss");
         let is_tab = lower.contains("tab_") || lower.contains("chat_");
 
-        let supports_thinking = is_claude || is_gpt ||
+        // Live transcribe/translate are non-reasoning speech models.
+        let is_speech_only = lower.contains("transcribe") || lower.contains("translate");
+        let supports_thinking = (is_claude || is_gpt ||
             lower.contains("thinking") ||
             lower.contains("gemini") ||
             lower.contains("agent") ||
-            lower == "antigravity-auto";
+            lower == "antigravity-auto") && !is_speech_only;
 
         let supports_vision = !is_gpt && !is_tab && !lower.contains("chat_");
 
@@ -478,6 +503,13 @@ async fn models_handler(headers: HeaderMap, Query(query): Query<HashMap<String, 
             (250_000, 64_000)
         } else if is_gpt {
             (131_072, 32_768)
+        } else if lower.contains("gemini-4-hydrogen-sonar") || lower.contains("gemini-4-argon") {
+            (1_048_576, 65_536)
+        } else if lower.contains("gemini-4-hydrogen")
+            || lower.contains("gemini-4-neon")
+            || lower.contains("gemini-4-carbon")
+        {
+            (1_048_576, 262_144)
         } else if is_tab {
             (16_384, 4_096)
         } else {
@@ -526,8 +558,7 @@ async fn models_handler(headers: HeaderMap, Query(query): Query<HashMap<String, 
 
 async fn oauth_start_handler(headers: HeaderMap) -> impl IntoResponse {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost:3000");
-    let proto = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok())
-        .unwrap_or(if host.contains("localhost") || host.contains("127.0.0.1") { "http" } else { "https" });
+    let proto = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).unwrap_or("http");
 
     let redirect_uri = std::env::var("OAUTH_REDIRECT_URI").unwrap_or_else(|_| format!("{}://{}/oauth-callback", proto, host));
     let verifier = generate_verifier();
@@ -553,8 +584,7 @@ async fn oauth_callback_handler(
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("localhost:3000");
-    let proto = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok())
-        .unwrap_or(if host.contains("localhost") || host.contains("127.0.0.1") { "http" } else { "https" });
+    let proto = headers.get("x-forwarded-proto").and_then(|h| h.to_str().ok()).unwrap_or("http");
     let redirect_uri = std::env::var("OAUTH_REDIRECT_URI").unwrap_or_else(|_| format!("{}://{}/oauth-callback", proto, host));
 
     let code = match query.get("code") {
@@ -1357,7 +1387,10 @@ async fn handle_chat_completion_internal(
     };
 
     let session_id = if !first_msg_str.is_empty() {
-        let seed = format!("{}:{}", user_ident, first_msg_str);
+        // Include the model: thoughtSignatures and any server-side prefix
+        // state are model-specific, so different models must not share a
+        // session (and future upstream prefix-caching keys on model too).
+        let seed = format!("{}:{}:{}", user_ident, model_name, first_msg_str);
         let mut hasher = Sha256::new();
         hasher.update(seed.as_bytes());
         hex::encode(hasher.finalize())
@@ -1478,6 +1511,8 @@ async fn handle_chat_completion_internal(
         }
 
         let is_reasoning_model = model_lower.contains("thinking") ||
+            model_lower.contains("gemini-4-argon") ||
+            model_lower.contains("gemini-4") ||
             model_lower.contains("gemini-3.8") ||
             model_lower.contains("gemini-3.7") ||
             model_lower.contains("gemini-3.6");

@@ -266,7 +266,7 @@ fn test_gemini_3_7_flash_high_resolution() {
     });
 
     let google_req = transform_to_google_body(&openai_body, "test-project", false, None, false);
-    assert_eq!(google_req["model"], "gemini-3.7-flash-tiered");
+    assert_eq!(google_req["model"], "gemini-3.7-flash-high");
     assert_eq!(google_req["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
 }
 
@@ -418,6 +418,117 @@ fn test_future_gemini_4_model_resolution_and_thinking() {
 }
 
 #[test]
+fn test_gemini_live_ids_preserved_exact() {
+    // Live models have no tier-split upstream ids: the proxy must pass the
+    // exact id through (never remap to flash variants, never strip -preview).
+    // See docs/live-models-research.md.
+    for model in [
+        "gemini-3.8-live",
+        "gemini-3.8-live-extended-thinking",
+        "gemini-3.5-transcribe-live",
+        "gemini-3.5-live-translate-preview",
+        "gemini-3.1-flash-live-preview",
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+    ] {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+        assert_eq!(google_req["model"], model, "live id mangled for {}", model);
+    }
+}
+
+#[test]
+fn test_gemini_live_alias_resolves_to_stable_default() {
+    let body = json!({
+        "model": "gemini-live",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+    assert_eq!(google_req["model"], "gemini-3.8-live");
+}
+
+#[test]
+fn test_gemini_live_base_omits_thinking_config() {
+    // Base gemini-3.8-live forbids thinkingLevel (fixed interleaved
+    // reasoning): omit thinkingConfig entirely by default.
+    for model in ["gemini-3.8-live", "gemini-3.5-transcribe-live"] {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+        let gen_config = &google_req["request"]["generationConfig"];
+        assert!(
+            gen_config.get("thinkingConfig").is_none(),
+            "{model} default must omit thinkingConfig"
+        );
+    }
+}
+
+#[test]
+fn test_gemini_live_extended_thinking_defaults() {
+    // The extended-thinking variant is the configurable-reasoning Live
+    // model: default budget pairs with the medium level.
+    let body = json!({
+        "model": "gemini-3.8-live-extended-thinking",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+    assert_eq!(google_req["model"], "gemini-3.8-live-extended-thinking");
+    let thinking = &google_req["request"]["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking["thinkingBudget"], 16000);
+    assert_eq!(thinking["thinkingLevel"], "medium");
+}
+
+#[test]
+fn test_gemini_live_extended_thinking_honors_effort() {
+    let body = json!({
+        "model": "gemini-3.8-live-extended-thinking",
+        "reasoning_effort": "high",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+    assert_eq!(google_req["model"], "gemini-3.8-live-extended-thinking");
+    let thinking = &google_req["request"]["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking["thinkingBudget"], 32768);
+    assert_eq!(thinking["thinkingLevel"], "high");
+}
+
+#[test]
+fn test_gemini_live_explicit_thinking_is_budget_only() {
+    // Explicit thinking params on a base live model pass through as
+    // budget-only: thinkingLevel is not supported there.
+    let body = json!({
+        "model": "gemini-3.8-live",
+        "thinking_budget": 40000,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+    let thinking = &google_req["request"]["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking["thinkingBudget"], 40000);
+    assert!(
+        thinking.get("thinkingLevel").is_none(),
+        "base live must never carry thinkingLevel"
+    );
+
+    // Same via tier suffix: suffix selects the budget, id stays exact.
+    let body = json!({
+        "model": "gemini-3.8-live-high",
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+    assert_eq!(google_req["model"], "gemini-3.8-live");
+    let thinking = &google_req["request"]["generationConfig"]["thinkingConfig"];
+    assert_eq!(thinking["thinkingBudget"], 32768);
+    assert!(
+        thinking.get("thinkingLevel").is_none(),
+        "base live must never carry thinkingLevel"
+    );
+}
+
+#[test]
 fn test_claude_55_variant_suffix_preserved() {
     // Live-verified 2026-10-04 (sandbox): 5-5 exists ONLY with -low/-medium/-high;
     // bare id 404s, so the transform must not strip the suffix.
@@ -435,5 +546,34 @@ fn test_claude_55_variant_suffix_preserved() {
         });
         let google_req = transform_to_google_body(&body, "test-project", false, None, false);
         assert_eq!(google_req["model"], model, "suffix stripped for {}", model);
+    }
+}
+
+#[test]
+fn test_gemini_4_hydrogen_family_resolution() {
+    // Antigravity 2.33 catalogue (2026-11-20): Hydrogen Sonar (M578) is the
+    // only enabled member; bare Hydrogen/Neon/Carbon are plan-gated. Upstream
+    // accepts the bare id plus a thinkingLevel, so caller suffixes must be
+    // stripped while the exact `-sonar` variant id is preserved.
+    for (model, expected, level) in [
+        ("gemini-4-hydrogen-sonar", "gemini-4-hydrogen-sonar", "low"),
+        ("gemini-4-hydrogen-sonar-high", "gemini-4-hydrogen-sonar", "high"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen", "medium"),
+        ("gemini-4-hydrogen-low", "gemini-4-hydrogen", "low"),
+        ("gemini-4-neon", "gemini-4-neon", "medium"),
+        ("gemini-4-neon-high", "gemini-4-neon", "high"),
+        ("gemini-4-neon-xhigh", "gemini-4-neon", "high"),
+        ("gemini-4-carbon", "gemini-4-carbon", "medium"),
+        ("gemini-4-carbon-low", "gemini-4-carbon", "low"),
+    ] {
+        let body = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let google_req = transform_to_google_body(&body, "test-project", false, None, false);
+        assert_eq!(google_req["model"], expected, "id mangled for {}", model);
+        let thinking = &google_req["request"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(thinking["thinkingLevel"], level, "level wrong for {}", model);
+        assert!(thinking.get("thinkingBudget").is_some());
     }
 }

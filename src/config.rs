@@ -183,6 +183,8 @@ impl Default for ProxyConfig {
         let mut timeouts = HashMap::new();
         timeouts.insert("default".to_string(), 60000);
         timeouts.insert("claude".to_string(), 90000);
+        timeouts.insert("gemini-4-argon".to_string(), 300000);
+        timeouts.insert("gemini-4".to_string(), 120000);
         timeouts.insert("gemini-3.8".to_string(), 120000);
         timeouts.insert("gemini-3.7".to_string(), 120000);
         timeouts.insert("gemini-3.6".to_string(), 120000);

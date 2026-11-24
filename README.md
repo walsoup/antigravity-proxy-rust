@@ -85,8 +85,16 @@ The proxy dynamically discovers and exposes models via `/v1/models` from upstrea
 
 ### 🎯 Key Models & Aliases
 *   `antigravity-auto` - Dynamic smart router (autonomously selects optimal model based on query complexity)
+*   `gemini-4-argon` - Gemini 4 Argon flagship reasoning (unified 1M input+output window, sync ceiling 65K; `-high`/`-medium`/`-low` select thinkingLevel, default `medium`; GA 2026-10-13)
+*   `gemini-4-hydrogen-sonar` - Gemini 4 Hydrogen Sonar (M578, live on the sandbox catalogue 2026-11-20; 1M context, 65K output, thinking/images/video/tools; default thinkingLevel `low`)
+*   `gemini-4-neon` / `gemini-4-hydrogen` / `gemini-4-carbon` - Gemini 4 family advertised by Antigravity 2.33 (1M context, 262K output); currently plan-gated upstream (Pro/Ultra; Carbon is Ultra-only) and return an upstream error until the subscription tier is active
+*   `gemini-live` - Gemini Live alias (resolves to stable `gemini-3.8-live`; best-effort text passthrough — realtime voice needs the Live WebSocket API, see `docs/live-models-research.md`)
+*   `gemini-3.8-live` / `-extended-thinking` - Live voice models (stable Sep 2026; only extended-thinking takes a thinking level)
+*   `gemini-3.5-transcribe-live` / `gemini-3.5-live-translate-preview` - Live speech-to-text / translation (recognized, non-reasoning)
 *   `gemini-flash` - Gemini Flash family (supports adaptive reasoning tiers: `-high`, `-medium`, `-low`, `-tiered`)
 *   `gemini-pro` / `gemini-pro-agent` - Gemini Pro family
+*   `gemini-3.8-flash-high` / `-medium` / `-low` / `-tiered` - Gemini 3.8 Flash tiers (M318/M319/M320/M322, live-verified 2026-10-12)
+*   `gemini-3.7-flash-high` / `-medium` / `-low` / `-tiered` - Gemini 3.7 Flash tiers (M298/M299/M300/M301, live-verified 2026-10-12)
 *   `claude-opus-4-6-thinking` - Claude Opus 4.6 Thinking
 *   `claude-sonnet-4-6` - Claude Sonnet 4.6
 *   `gpt-oss-120b-medium` - GPT OSS 120B Medium
