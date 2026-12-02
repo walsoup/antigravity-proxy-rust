@@ -6,6 +6,8 @@ config.json
 proxy_error.log
 proxy_error.log.old
 .env
+.env.*
+!.env.example
 captured_prompts.jsonl
 captured_dataset.jsonl
 *.jsonl
